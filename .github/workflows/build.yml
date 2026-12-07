@@ -1,0 +1,231 @@
+name: Build Pixel Factory
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag for this build"
+        required: true
+        type: string
+      note:
+        description: "Optional note"
+        required: false
+        default: ""
+        type: string
+      issue_number:
+        description: "Issue number used as live log channel"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: write
+  actions: read
+  issues: write
+
+jobs:
+  compile:
+    name: compile pixel factory
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout CI repo
+        uses: actions/checkout@v4
+
+      - name: Extract source.zip
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -f source.zip || { echo "::error::source.zip not found in repo"; exit 1; }
+          echo "source.zip size: $(stat -c%s source.zip) bytes"
+          python3 - <<'PY'
+          import os, zipfile, shutil
+          zipfile.ZipFile("source.zip").extractall("extracted")
+          cand = []
+          for d, dirs, files in os.walk("extracted"):
+              if any(f in files for f in ("settings.gradle", "settings.gradle.kts", "gradlew", "pom.xml", "package.json")):
+                  cand.append(d)
+          root = min(cand, key=lambda p: p.count(os.sep)) if cand else "extracted"
+          if os.path.exists("project"):
+              shutil.rmtree("project")
+          shutil.move(root, "project")
+          print("project root:", root)
+          print("top-level entries:", len(os.listdir("project")))
+          PY
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK (API 36 / build-tools 36.0.0)
+        shell: bash
+        run: |
+          set -euo pipefail
+          export ANDROID_HOME="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          echo "ANDROID_HOME=$ANDROID_HOME" >> "$GITHUB_ENV"
+          SDKM=""
+          for p in "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+                   "$ANDROID_HOME/cmdline-tools/bin/sdkmanager" \
+                   "$ANDROID_HOME/tools/bin/sdkmanager" \
+                   "$(command -v sdkmanager || true)"; do
+            if [ -n "$p" ] && [ -x "$p" ]; then SDKM="$p"; break; fi
+          done
+          test -n "$SDKM" || { echo "::error::sdkmanager not found"; exit 1; }
+          yes | "$SDKM" --licenses >/dev/null 2>&1 || true
+          "$SDKM" "platforms;android-36" "build-tools;36.0.0" "platform-tools"
+          echo "== installed platforms =="; ls "$ANDROID_HOME/platforms"
+          echo "== installed build-tools =="; ls "$ANDROID_HOME/build-tools"
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Fetch Arc composite build (Mindustry only)
+        shell: bash
+        working-directory: project
+        run: |
+          set -euo pipefail
+          if grep -Rsq 'includeBuild("../Arc")' settings.gradle* 2>/dev/null; then
+            echo "Mindustry detected: cloning Anuken/Arc next to project"
+            git clone --depth=1 https://github.com/Anuken/Arc.git ../Arc
+          else
+            echo "No local Arc needed"
+          fi
+
+      - name: Compile Android APK
+        shell: bash
+        working-directory: project
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ISSUE_NUMBER: ${{ inputs.issue_number }}
+        run: |
+          set -o pipefail
+          {
+            echo "=== android build start $(date -u +%FT%TZ) ==="
+            chmod +x ./gradlew 2>/dev/null || true
+            # AGP 8.2.2 + Gradle 9.3.1: 当 processDebugJavaRes 是 NO-SOURCE 时，
+            # mergeDebugJavaResource 不生成 base.jar，而 R8 仍把它列为 data resource，
+            # 报 java.nio.file.NoSuchFileException。
+            # 做法一：放一个占位 Java resource，让 merge 任务正常产出 base.jar；
+            # 做法二：init script 在 merge 结束时 / R8 开始前兜底补一个合法空 jar。
+            mkdir -p android/src/main/resources
+            printf 'ci-placeholder\n' > android/src/main/resources/ci-placeholder.txt
+            cat > ../fix-r8.gradle <<'GROOVY'
+          import java.util.zip.ZipOutputStream
+          gradle.taskGraph.whenReady { graph ->
+              graph.allTasks.each { t ->
+                  if (t.path == ':android:minifyDebugWithR8') {
+                      t.doFirst {
+                          def bd = t.project.layout.buildDirectory.get().asFile
+                          def f = new File(bd, 'intermediates/merged_java_res/debug/base.jar')
+                          if (!f.exists()) {
+                              f.parentFile.mkdirs()
+                              def z = new ZipOutputStream(new FileOutputStream(f))
+                              z.close()
+                              println "[fix-r8] created empty ${f}"
+                          }
+                      }
+                      println "[fix-r8] hooked ${t.path}"
+                  }
+              }
+          }
+          GROOVY
+            if ! ./gradlew -I ../fix-r8.gradle android:assembleDebug --no-daemon --console=plain --stacktrace; then
+              echo "[fallback] R8 仍失败，关闭 minify 后重试"
+              sed -i 's/minifyEnabled = true/minifyEnabled = false/; s/shrinkResources = true/shrinkResources = false/' android/build.gradle
+              ./gradlew android:assembleDebug --no-daemon --console=plain --stacktrace
+            fi
+            echo "=== android build done $(date -u +%FT%TZ) ==="
+          } 2>&1 | python3 -u ../logrelay.py
+
+      - name: Package arm64 APK
+        shell: bash
+        working-directory: project
+        env:
+          TAG: ${{ inputs.tag }}
+          NOTE: ${{ inputs.note }}
+        run: |
+          set -euo pipefail
+          APK="android/build/outputs/apk/debug/android-debug.apk"
+          if [ ! -f "$APK" ]; then
+            echo "::error::debug APK not found"
+            find . -name '*.apk' -print || true
+            exit 1
+          fi
+          echo "== source APK =="
+          ls -lh "$APK"
+          echo "== bundled ABIs =="
+          unzip -l "$APK" | grep -oE 'lib/[^/]+/' | sort -u || true
+
+          BT="$ANDROID_HOME/build-tools/36.0.0"
+          W="$RUNNER_TEMP/pfapk"; rm -rf "$W"; mkdir -p "$W"
+
+          # 原样保留全架构包
+          cp "$APK" "$GITHUB_WORKSPACE/Mindustry-universal-$TAG.apk"
+
+          # 剔除其它 ABI 与旧签名，只留 arm64-v8a
+          cp "$APK" "$W/arm64-work.apk"
+          zip -dq "$W/arm64-work.apk" \
+            'lib/armeabi-v7a/*' 'lib/x86/*' 'lib/x86_64/*' \
+            'META-INF/*.SF' 'META-INF/*.RSA' 'META-INF/*.DSA' \
+            'META-INF/MANIFEST.MF' || true
+          "$BT/zipalign" -f -p 4 "$W/arm64-work.apk" "$W/arm64-aligned.apk"
+
+          KS="$HOME/.android/debug.keystore"
+          if [ ! -f "$KS" ]; then
+            mkdir -p "$HOME/.android"
+            keytool -genkeypair -v -keystore "$KS" -storepass android \
+              -keypass android -alias androiddebugkey -keyalg RSA \
+              -keysize 2048 -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US" >/dev/null 2>&1
+          fi
+          "$BT/apksigner" sign --ks "$KS" --ks-pass pass:android \
+            --key-pass pass:android --ks-key-alias androiddebugkey \
+            --out "$GITHUB_WORKSPACE/Mindustry-arm64-v8a-$TAG.apk" \
+            "$W/arm64-aligned.apk"
+          "$BT/apksigner" verify --verbose "$GITHUB_WORKSPACE/Mindustry-arm64-v8a-$TAG.apk"
+
+          echo "== arm64 APK ABIs =="
+          unzip -l "$GITHUB_WORKSPACE/Mindustry-arm64-v8a-$TAG.apk" | grep -oE 'lib/[^/]+/' | sort -u || true
+
+          DIST="$RUNNER_TEMP/pf-dist"; rm -rf "$DIST"; mkdir -p "$DIST"
+          cp "$GITHUB_WORKSPACE/Mindustry-arm64-v8a-$TAG.apk" "$DIST/"
+          cp "$GITHUB_WORKSPACE/Mindustry-universal-$TAG.apk" "$DIST/"
+          cat > "$DIST/BUILD_INFO.txt" <<EOF
+          tag=$TAG
+          note=$NOTE
+          run_id=${{ github.run_id }}
+          run_number=${{ github.run_number }}
+          sha=${{ github.sha }}
+          built_at=$(date -u +%FT%TZ)
+          target=android-arm64-v8a
+          build_task=android:assembleDebug
+          primary=Mindustry-arm64-v8a-$TAG.apk
+          EOF
+          cd "$DIST"
+          zip -qr "$GITHUB_WORKSPACE/pixel-factory-$TAG.zip" .
+          ls -lh "$GITHUB_WORKSPACE"/Mindustry-*.apk "$GITHUB_WORKSPACE/pixel-factory-$TAG.zip"
+
+      - name: Upload artifact (backup)
+        uses: actions/upload-artifact@v4
+        with:
+          name: pixel-factory-${{ inputs.tag }}
+          path: pixel-factory-${{ inputs.tag }}.zip
+          if-no-files-found: error
+
+      - name: Publish release (download link)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          gh release create "$TAG" \
+            "Mindustry-arm64-v8a-$TAG.apk" \
+            "Mindustry-universal-$TAG.apk" \
+            "pixel-factory-$TAG.zip" \
+            --title "像素工厂 arm64 APK $TAG" \
+            --notes "workflow_dispatch 自动编译 android:assembleDebug；主产物为 arm64-v8a 专用 APK（debug 签名，可直接安装）。run_id=${{ github.run_id }}"
+          URL="https://github.com/${{ github.repository }}/releases/download/$TAG/Mindustry-arm64-v8a-$TAG.apk"
+          echo "DOWNLOAD_URL=$URL"
+          echo "DOWNLOAD_URL=$URL" >> "$GITHUB_STEP_SUMMARY"
