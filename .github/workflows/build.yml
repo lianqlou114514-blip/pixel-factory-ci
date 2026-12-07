@@ -1,0 +1,152 @@
+name: Build Pixel Factory
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag for this build"
+        required: true
+        type: string
+      note:
+        description: "Optional note"
+        required: false
+        default: ""
+        type: string
+      issue_number:
+        description: "Issue number used as live log channel"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: write
+  actions: read
+  issues: write
+
+jobs:
+  compile:
+    name: compile pixel factory
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout CI repo
+        uses: actions/checkout@v4
+
+      - name: Extract source.zip
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -f source.zip || { echo "::error::source.zip not found in repo"; exit 1; }
+          echo "source.zip size: $(stat -c%s source.zip) bytes"
+          python3 - <<'PY'
+          import os, zipfile, shutil
+          zipfile.ZipFile("source.zip").extractall("extracted")
+          cand = []
+          for d, dirs, files in os.walk("extracted"):
+              if any(f in files for f in ("settings.gradle", "settings.gradle.kts", "gradlew", "pom.xml", "package.json")):
+                  cand.append(d)
+          root = min(cand, key=lambda p: p.count(os.sep)) if cand else "extracted"
+          if os.path.exists("project"):
+              shutil.rmtree("project")
+          shutil.move(root, "project")
+          print("project root:", root)
+          print("top-level entries:", len(os.listdir("project")))
+          PY
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Fetch Arc composite build (Mindustry only)
+        shell: bash
+        working-directory: project
+        run: |
+          set -euo pipefail
+          if grep -Rsq 'includeBuild("../Arc")' settings.gradle* 2>/dev/null; then
+            echo "Mindustry detected: cloning Anuken/Arc next to project"
+            git clone --depth=1 https://github.com/Anuken/Arc.git ../Arc
+          else
+            echo "No local Arc needed"
+          fi
+
+      - name: Compile
+        shell: bash
+        working-directory: project
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ISSUE_NUMBER: ${{ inputs.issue_number }}
+        run: |
+          set -o pipefail
+          {
+            echo "=== compile start $(date -u +%FT%TZ) ==="
+            chmod +x ./gradlew 2>/dev/null || true
+            if [ -f ./gradlew ]; then
+              if grep -Rqs 'desktop' settings.gradle* 2>/dev/null; then
+                ./gradlew desktop:dist --no-daemon --console=plain --stacktrace
+              else
+                ./gradlew build --no-daemon --console=plain --stacktrace
+              fi
+            elif [ -f pom.xml ]; then
+              mvn -B -DskipTests package
+            elif [ -f package.json ]; then
+              npm ci && npm run build
+            else
+              echo "::error::unknown build system"; exit 1
+            fi
+            echo "=== compile done $(date -u +%FT%TZ) ==="
+          } 2>&1 | python3 -u ../logrelay.py
+
+      - name: Package build output
+        shell: bash
+        working-directory: project
+        env:
+          TAG: ${{ inputs.tag }}
+          NOTE: ${{ inputs.note }}
+        run: |
+          set -euo pipefail
+          DIST="$RUNNER_TEMP/pf-dist"
+          rm -rf "$DIST"; mkdir -p "$DIST"
+          find . -type f \( -path '*/build/libs/*.jar' -o -path '*/target/*.jar' -o -path '*/build/distributions/*.zip' \) \
+            ! -path './.gradle/*' -print0 | xargs -0 -r -I{} cp {} "$DIST/"
+          if [ -f desktop/build/libs/Mindustry.jar ]; then
+            cp desktop/build/libs/Mindustry.jar "$DIST/Mindustry.jar"
+          fi
+          if [ -z "$(ls -A "$DIST")" ]; then
+            echo "::error::no build output found"; exit 1
+          fi
+          cat > "$DIST/BUILD_INFO.txt" <<EOF
+          tag=$TAG
+          note=$NOTE
+          run_id=${{ github.run_id }}
+          run_number=${{ github.run_number }}
+          sha=${{ github.sha }}
+          built_at=$(date -u +%FT%TZ)
+          EOF
+          cd "$DIST"
+          zip -qr "$GITHUB_WORKSPACE/pixel-factory-$TAG.zip" .
+          ls -lh "$GITHUB_WORKSPACE/pixel-factory-$TAG.zip"
+
+      - name: Upload artifact (backup)
+        uses: actions/upload-artifact@v4
+        with:
+          name: pixel-factory-${{ inputs.tag }}
+          path: pixel-factory-${{ inputs.tag }}.zip
+          if-no-files-found: error
+
+      - name: Publish release (download link)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          gh release create "$TAG" "pixel-factory-$TAG.zip" \
+            --title "像素工厂编译产物 $TAG" \
+            --notes "workflow_dispatch 自动编译；源码包由本地脚本推送。run_id=${{ github.run_id }}"
+          URL="https://github.com/${{ github.repository }}/releases/download/$TAG/pixel-factory-$TAG.zip"
+          echo "DOWNLOAD_URL=$URL"
+          echo "DOWNLOAD_URL=$URL" >> "$GITHUB_STEP_SUMMARY"
